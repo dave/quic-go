@@ -2,11 +2,13 @@ package quic
 
 import (
 	"fmt"
+	"sync/atomic"
 
 	"github.com/quic-go/quic-go/internal/handshake"
 	"github.com/quic-go/quic-go/internal/monotime"
 	"github.com/quic-go/quic-go/internal/protocol"
 	"github.com/quic-go/quic-go/internal/qerr"
+	"github.com/quic-go/quic-go/internal/utils"
 	"github.com/quic-go/quic-go/internal/wire"
 )
 
@@ -144,6 +146,61 @@ func (u *packetUnpacker) unpackLongHeaderPacket(opener handshake.LongHeaderOpene
 	return extHdr, decrypted, nil
 }
 
+// viatrailMaxAlternatePNAttempts bounds the alternate-packet-number
+// retry loop applied on top of the standard 1-RTT decrypt path.
+//
+// Background: a peer may emit a 1-byte truncated packet number (RFC 9000
+// §17.1 permits this) that decodes ambiguously when the receiver
+// observes more than 128 packets reordered. The DecodePacketNumber
+// function picks one candidate, but the actual packet number can be
+// off by ±256·k. The AEAD nonce is derived from the full packet
+// number, so the receiver fails to decrypt an otherwise-good packet.
+//
+// Cloudflare quiche has this behaviour and it manifests as
+// payload_decrypt_error on connections from quic-go to Cloudflare
+// edges. We've filed cloudflare/quiche#2448 with the upstream fix
+// (floor pkt_num_len at 2 bytes) but until that ships in the edge
+// fleet we work around it here: on initial AEAD failure, retry with
+// pn ± 256·k (or ± 65536·k for 2-byte truncation) for k=1..N. AEAD
+// authentication is strong, so wrong candidates simply fail; only
+// the genuinely-correct candidate produces valid plaintext. Cost is
+// up to 2·N AEAD opens (~5µs each on AES-GCM) per genuinely-failed
+// packet — negligible compared to the multi-second stalls the bug
+// causes in production.
+//
+// Remove this entire workaround once the upstream quiche fix has
+// rolled out across the relevant edge networks.
+const viatrailMaxAlternatePNAttempts = 10
+
+// viatrailPNRetryStats accumulates the outcome of the alternate-PN
+// retry path so we can confirm the workaround is firing in production
+// and quantify how often the bug actually triggers. Counters are
+// exported via ViatrailPNRetryStats() for periodic logging.
+var (
+	viatrailRetryAttempted atomic.Uint64 // packets that reached the retry loop (initial Open failed)
+	viatrailRetryRecovered atomic.Uint64 // packets the retry loop successfully decrypted
+	viatrailRetryExhausted atomic.Uint64 // packets where every alternate candidate also failed
+)
+
+// ViatrailPNRetryStats returns a snapshot of the alternate-PN retry
+// counters: (attempted, recovered, exhausted). Intended for periodic
+// logging by the application — call it at probe stats intervals to
+// confirm the workaround is firing and to spot trends. Removed once
+// the upstream quiche fix is live.
+func ViatrailPNRetryStats() (attempted, recovered, exhausted uint64) {
+	return viatrailRetryAttempted.Load(), viatrailRetryRecovered.Load(), viatrailRetryExhausted.Load()
+}
+
+// ViatrailGlobalQuicStats re-exports the process-wide aggregator from
+// internal/utils so callers can read it without importing internals.
+// Used by the application's download log to surface live QUIC health
+// (RTT, packet loss, bytes sent/received) alongside the pn-retry
+// counters above. Same lifecycle: remove the whole infrastructure once
+// the workarounds it informs are no longer needed.
+func ViatrailGlobalQuicStats() utils.ViatrailGlobalStatsSnapshot {
+	return utils.ViatrailGlobalStats()
+}
+
 func (u *packetUnpacker) unpackShortHeaderPacket(opener handshake.ShortHeaderOpener, rcvTime monotime.Time, data []byte) (protocol.PacketNumber, protocol.PacketNumberLen, protocol.KeyPhaseBit, []byte, error) {
 	l, pn, pnLen, kp, parseErr := u.unpackShortHeader(opener, data)
 	// If the reserved bits are set incorrectly, we still need to continue unpacking.
@@ -154,10 +211,42 @@ func (u *packetUnpacker) unpackShortHeaderPacket(opener handshake.ShortHeaderOpe
 	}
 	pn = opener.DecodePacketNumber(pn, pnLen)
 	decrypted, err := opener.Open(data[l:l], data[l:], rcvTime, pn, kp, data[:l])
-	if err != nil {
-		return 0, 0, 0, nil, err
+	if err == nil {
+		return pn, pnLen, kp, decrypted, parseErr
 	}
-	return pn, pnLen, kp, decrypted, parseErr
+
+	// Decryption failed — could be a truncated-packet-number ambiguity
+	// from a server that emits 1-byte truncation under packet reorder.
+	// Retry with alternate candidates pn ± step·k. The step matches the
+	// truncation range advertised in the header so we walk through the
+	// neighbouring decode-window slots that the (potentially-too-narrow)
+	// truncation is hiding.
+	viatrailRetryAttempted.Add(1)
+	step := protocol.PacketNumber(1) << (uint(pnLen) * 8)
+	// Save the ciphertext before retry: opener.Open does in-place AEAD
+	// decryption (dst and src share the same backing array), and a
+	// failed Open may leave the src bytes in an indeterminate state.
+	ciphertext := make([]byte, len(data)-l)
+	copy(ciphertext, data[l:])
+	aad := data[:l]
+	for k := protocol.PacketNumber(1); k <= viatrailMaxAlternatePNAttempts; k++ {
+		for _, sign := range [...]protocol.PacketNumber{1, -1} {
+			candidate := pn + sign*k*step
+			if candidate < 0 {
+				continue
+			}
+			altDst := make([]byte, 0, len(ciphertext))
+			ctCopy := make([]byte, len(ciphertext))
+			copy(ctCopy, ciphertext)
+			altDecrypted, altErr := opener.Open(altDst, ctCopy, rcvTime, candidate, kp, aad)
+			if altErr == nil {
+				viatrailRetryRecovered.Add(1)
+				return candidate, pnLen, kp, altDecrypted, parseErr
+			}
+		}
+	}
+	viatrailRetryExhausted.Add(1)
+	return 0, 0, 0, nil, err
 }
 
 func (u *packetUnpacker) unpackShortHeader(hd headerDecryptor, data []byte) (int, protocol.PacketNumber, protocol.PacketNumberLen, protocol.KeyPhaseBit, error) {

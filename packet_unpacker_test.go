@@ -208,9 +208,13 @@ func testUnpackShortHeaderPacket(t *testing.T, incorrectReservedBits bool, decry
 	opener.EXPECT().DecryptHeader(gomock.Any(), gomock.Any(), gomock.Any())
 	cs.EXPECT().Get1RTTOpener().Return(opener, nil)
 	opener.EXPECT().DecodePacketNumber(gomock.Any(), gomock.Any()).Return(protocol.PacketNumber(1234))
+	// AnyTimes() because the alternate-PN retry loop in
+	// unpackShortHeaderPacket may invoke Open up to 1+2*N times when
+	// the initial attempt fails (it stops on first success). Success
+	// paths still call Open exactly once.
 	opener.EXPECT().Open(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(
 		decryptResult.decrypted, decryptResult.err,
-	)
+	).AnyTimes()
 	pn, pnLen, kp, data, err := unpacker.UnpackShortHeader(monotime.Now(), append(hdrRaw, payload...))
 	if expectedErr != nil {
 		require.ErrorIs(t, err, expectedErr)

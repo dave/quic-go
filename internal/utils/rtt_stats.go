@@ -101,6 +101,7 @@ func (r *RTTStats) UpdateRTT(sendDelta, ackDelay time.Duration) {
 		sample -= ackDelay
 	}
 	r.latestRTT.Store(sample.Nanoseconds())
+	ViatrailUpdateRTT(sample.Nanoseconds())
 	// First time call.
 	if !r.hasMeasurement {
 		r.hasMeasurement = true
